@@ -373,9 +373,12 @@ fn cmd_list(ui: &Ui) -> i32 {
                 ui.fort("TOKEN")
             );
             for c in &comptes {
-                let etat = match prefix_de(c) {
-                    Ok(prefix) => etat_token(&mut vault, &prefix),
-                    Err(_) => "vault_prefix invalide".to_string(),
+                let etat = match c.vault_prefix() {
+                    None => "mdp au vault".to_string(),
+                    Some(_) => match prefix_de(c) {
+                        Ok(prefix) => etat_token(&mut vault, &prefix),
+                        Err(_) => "vault_prefix invalide".to_string(),
+                    },
                 };
                 println!(
                     "{:<16} {:<10} {:<34} {}",
