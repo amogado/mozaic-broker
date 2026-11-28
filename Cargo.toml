@@ -1,0 +1,23 @@
+[package]
+name = "mozaic-broker"
+version = "0.1.0"
+edition = "2024"
+license = "PolyForm-Noncommercial-1.0.0"
+description = "CLI mozaic : obtient un token Microsoft Graph via le broker SSO macOS (Company Portal / PRT) et le stocke dans mozaic-vault sous mailclient.<id>.oauth_token — secrets jamais en clair"
+repository = "https://github.com/amogado/mozaic-broker"
+readme = "README.md"
+keywords = ["oauth2", "cli", "mozaic", "microsoft", "broker"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+
+[[bin]]
+name = "mozaic-broker"
+path = "src/main.rs"
+
+[lib]
+name = "mozaic_broker"
+path = "src/lib.rs"
