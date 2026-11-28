@@ -187,7 +187,7 @@ pub fn executer_helper(
 }
 
 /// Indice fixe (texte du CLI, pas du helper) pour les codes de sortie connus.
-fn indice_pour_code(rc: i32) -> &'static str {
+pub fn indice_pour_code(rc: i32) -> &'static str {
     match rc {
         10 => " — msal absent : pip install \"msal[broker]>=1.31,<2\"",
         12 => " — aucun compte broker : fais login d'abord",

@@ -590,7 +590,13 @@ fn cmd_doctor(ui: &Ui) -> i32 {
             }
         }
         Err(e) => {
-            println!("{} helper broker: {e}", ui.err("KO"));
+            // code 10 = msal absent : on ajoute l'indice d'install (texte du CLI)
+            let indice = if e.contains("code 10") {
+                broker::indice_pour_code(10)
+            } else {
+                ""
+            };
+            println!("{} helper broker: {e}{indice}", ui.err("KO"));
             rc = 1;
         }
     }
