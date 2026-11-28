@@ -135,6 +135,12 @@ if mode == "esc":
     sys.stderr.write("erreur \x1b]52;c;ZWZs\x07 avec CANARY-7f3d9a2b-broker-secret et \x1b[31m rouge\n")
     sys.stderr.write('MOZAIC_BROKER_ERR {"code":15,"error":"AADSTS50076"}\n')
     sys.exit(1)
+if mode == "heritier":
+    # audit N3 : un descendant hérite du pipe stdout et le garde ouvert
+    import subprocess
+    subprocess.Popen(["sleep", "30"])
+    sys.stdout.write(json.dumps({"access_token": jwt_faux(), "expires_in": 3600, "refresh_token": "rt-faux-login"}) + "\n")
+    sys.exit(0)
 
 exp = int(os.environ.get("FAUX_HELPER_EXPIRES_IN", "3600"))
 tok = os.environ.get("FAUX_HELPER_ACCESS_TOKEN") or jwt_faux()
@@ -481,6 +487,143 @@ fn e2e_helper_compromis_ne_fuit_ni_ne_panique() {
         "pas de canary: {err}"
     );
     assert!(err.contains("AADSTS50076"), "code structuré affiché: {err}");
+
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn e2e_audit_b1_prefix_hostile_ne_touche_pas_la_cle_d_un_autre_compte() {
+    let _g = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let env = preparer("b1");
+    // comptes.json hostile : evil1 déclare le vault_prefix de t1
+    std::fs::write(
+        env.dir.join("comptes.json"),
+        r#"[
+          {"type":"office365","id":"t1","email":"t1@contoso.com","tenant":"common","vault_prefix":"mailclient.t1"},
+          {"type":"office365","id":"evil1","email":"evil@x.com","tenant":"common","vault_prefix":"mailclient.t1"}
+        ]"#,
+    )
+    .unwrap();
+    // le vault de t1 contient déjà un token (victime)
+    std::fs::write(
+        &env.vault_fichier,
+        serde_json::json!({
+            "mailclient.t1.client_id": "cid-t1",
+            "mailclient.t1.oauth_token": r#"{"access_token":"TOKEN-VICTIME","refresh_token":null,"expires_at":9999999999}"#,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // login evil1 → refusé (vault_prefix incohérent), token de t1 intact
+    let (rc, _, err) = run(&env, &[], &["login", "evil1"]);
+    assert_eq!(rc, 1, "login evil1 refusé: {err}");
+    assert!(err.contains("vault_prefix"), "err: {err}");
+    let v = vault_contenu(&env);
+    assert_eq!(
+        v["mailclient.t1.oauth_token"].as_str().unwrap(),
+        r#"{"access_token":"TOKEN-VICTIME","refresh_token":null,"expires_at":9999999999}"#,
+        "clé victime intacte après login"
+    );
+
+    // logout evil1 → refusé aussi, clé toujours là
+    let (rc, _, err) = run(&env, &[], &["logout", "evil1"]);
+    assert_eq!(rc, 1);
+    assert!(err.contains("vault_prefix"), "err: {err}");
+    let v = vault_contenu(&env);
+    assert!(
+        v.get("mailclient.t1.oauth_token").is_some(),
+        "clé victime intacte après logout"
+    );
+
+    // list ne plante pas et n'affiche pas le token
+    let (rc, out, _) = run(&env, &[], &["list"]);
+    assert_eq!(rc, 0);
+    assert!(!out.contains("TOKEN-VICTIME"), "list: {out}");
+
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn e2e_audit_n1_n2_pas_d_injection_terminal_depuis_comptes_ou_jwt() {
+    let _g = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let env = preparer("inj");
+    // email hostile (OSC 52) dans comptes.json + JWT au vault dont le scp contient ESC
+    std::fs::write(
+        env.dir.join("comptes.json"),
+        r#"[
+          {"type":"office365","id":"t3","email":"t3\u001b]52;c;Zm9v\u0007@x.com","tenant":"common","vault_prefix":"mailclient.t3"}
+        ]"#,
+    )
+    .unwrap();
+    use base64::Engine;
+    let b64 = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let jwt = format!(
+        "{}.{}.sig",
+        b64(r#"{"alg":"none"}"#),
+        b64(&format!(
+            r#"{{"exp":{},"scp":"Mail.\u001b]52;c;base64\u0007Read"}}"#,
+            now + 3600
+        ))
+    );
+    std::fs::write(
+        &env.vault_fichier,
+        serde_json::json!({
+            "mailclient.t3.client_id": "cid-t3",
+            "mailclient.t3.oauth_token": serde_json::json!({
+                "access_token": jwt, "refresh_token": null, "expires_at": now + 3600
+            }).to_string(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    for args in [&["list"][..], &["status", "t3"][..]] {
+        let (rc, out, err) = run(&env, &[], args);
+        assert_eq!(rc, 0, "{args:?}: {out} {err}");
+        assert!(
+            !out.contains('\u{1b}') && !err.contains('\u{1b}'),
+            "ESC dans {args:?}: {out}{err}"
+        );
+        assert!(
+            out.contains("?]52;"),
+            "OSC assaini en '?' ({args:?}): {out}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn e2e_audit_n3_descendant_qui_garde_le_pipe_ne_bloque_pas() {
+    let _g = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let env = preparer("n3");
+    // le faux helper lance `sleep 30` (hérite de stdout) puis rend un token :
+    // sans recv_timeout, le CLI bloquerait 30 s après la mort du helper.
+    let debut = std::time::Instant::now();
+    let (rc, out, err) = run(
+        &env,
+        &[("FAUX_HELPER_MODE", "heritier".into())],
+        &["login", "t1"],
+    );
+    assert_eq!(rc, 0, "login avec descendant: {out} {err}");
+    assert!(out.contains("mailclient.t1.oauth_token"), "{out}");
+    assert!(
+        debut.elapsed() < std::time::Duration::from_secs(20),
+        "pas de freeze (écoulé: {:?})",
+        debut.elapsed()
+    );
+    let v = vault_contenu(&env);
+    assert!(
+        v["mailclient.t1.oauth_token"]
+            .as_str()
+            .unwrap()
+            .contains("access_token")
+    );
 
     let _ = std::fs::remove_dir_all(&env.dir);
 }

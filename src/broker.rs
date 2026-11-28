@@ -41,27 +41,41 @@ pub const COMPANY_PORTAL_APP: &str = "/Applications/Company Portal.app";
 /// Scope Graph par défaut (identique à mozaic-auth / mozaic-mailclient).
 pub const SCOPES_DEFAUT: &str = "https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/Mail.Send https://graph.microsoft.com/User.Read offline_access";
 
-/// Lit un flux jusqu'à EOF en plafonnant à `cap` octets lus.
-fn lire_borne<R: Read + Send + 'static>(mut r: R, cap: usize) -> Receiver<String> {
+/// Lit un flux par chunks (émis un par un sur le channel) jusqu'à EOF ou
+/// erreur. Le lecteur bloque si un descendant du helper garde le pipe ouvert.
+fn lire_borne<R: Read + Send + 'static>(mut r: R) -> Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut buf: Vec<u8> = Vec::new();
         let mut tmp = [0u8; 8192];
         loop {
             match r.read(&mut tmp) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if buf.len() <= cap {
-                        let take = (cap + 1 - buf.len()).min(n);
-                        buf.extend_from_slice(&tmp[..take]);
+                    if tx.send(tmp[..n].to_vec()).is_err() {
+                        break;
                     }
                 }
                 Err(_) => break,
             }
         }
-        let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
     });
     rx
+}
+
+/// Collecte les chunks reçus, plafonné à `cap`. Termine à EOF (channel fermé)
+/// ou après 2 s sans nouveau chunk — un descendant du helper qui hérite du
+/// pipe ne doit pas bloquer le CLI indéfiniment (audit N3).
+fn vider_borne(rx: Receiver<Vec<u8>>, cap: usize) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    // Termine à EOF (channel fermé) ou après 2 s sans chunk (pipe tenu ouvert
+    // par un descendant du helper).
+    while let Ok(chunk) = rx.recv_timeout(Duration::from_secs(2)) {
+        if buf.len() <= cap {
+            let take = (cap + 1 - buf.len()).min(chunk.len());
+            buf.extend_from_slice(&chunk[..take]);
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 /// Appel du helper broker. `action` = login | refresh | doctor.
@@ -111,8 +125,8 @@ pub fn spawn_helper(
     }
     let stdout = child.stdout.take().ok_or("stdout helper indisponible")?;
     let stderr = child.stderr.take().ok_or("stderr helper indisponible")?;
-    let rx_out = lire_borne(stdout, TAILLE_STDOUT_MAX);
-    let rx_err = lire_borne(stderr, TAILLE_STDERR_MAX);
+    let rx_out = lire_borne(stdout);
+    let rx_err = lire_borne(stderr);
     let deadline = Instant::now() + Duration::from_secs(TIMEOUT_BROKER_SECS);
     let status = loop {
         match child.try_wait() {
@@ -130,8 +144,11 @@ pub fn spawn_helper(
             Err(e) => return Err(format!("attente du helper: {e}")),
         }
     };
-    let out = rx_out.recv().unwrap_or_default();
-    let err = rx_err.recv().unwrap_or_default();
+    // Le process est mort, mais un descendant peut hériter des pipes et les
+    // garder ouverts (audit N3) : collecte avec timeout, jamais de blocage
+    // indéfini.
+    let out = vider_borne(rx_out, TAILLE_STDOUT_MAX);
+    let err = vider_borne(rx_err, TAILLE_STDERR_MAX);
     Ok((status.code().unwrap_or(-1), out, err))
 }
 

@@ -179,6 +179,27 @@ fn trouver_compte<'a>(comptes: &'a [Compte], a: &Args) -> Result<&'a Compte, Err
         .ok_or_else(|| Erreur(format!("compte '{id}' inconnu (voir mozaic-broker list)")))
 }
 
+/// Préfixe vault d'un compte, sous réserve de la convention stricte
+/// `mailclient.<id>` (audit B1 : un comptes.json hostile ou mal édité ne doit
+/// jamais pouvoir cibler la clé vault d'un AUTRE compte).
+fn prefix_de(c: &Compte) -> Result<String, Erreur> {
+    let id = c.id();
+    if !comptes::id_valide(id) {
+        return Err(Erreur(format!(
+            "id de compte invalide dans comptes.json : '{}'",
+            assainir_texte(id)
+        )));
+    }
+    let attendu = format!("mailclient.{id}");
+    match c.vault_prefix() {
+        Some(p) if p == attendu => Ok(p.to_string()),
+        Some(p) => Err(Erreur(format!(
+            "vault_prefix '{p}' incohérent pour le compte '{id}' (attendu '{attendu}') — comptes.json à corriger"
+        ))),
+        None => Err(Erreur("compte sans vault_prefix".into())),
+    }
+}
+
 /// Compte office365 avec préfixe vault, sinon erreur nommée (broker = MS only).
 fn trouver_compte_o365<'a>(
     comptes: &'a [Compte],
@@ -194,10 +215,7 @@ fn trouver_compte_o365<'a>(
             )));
         }
     }
-    let prefix = c
-        .vault_prefix()
-        .ok_or_else(|| Erreur("compte sans vault_prefix".into()))?
-        .to_string();
+    let prefix = prefix_de(c)?;
     Ok((c, prefix))
 }
 
@@ -265,7 +283,7 @@ fn cmd_login(a: &Args, ui: &Ui) -> i32 {
             println!(
                 "{} broker SSO macOS pour {} — Company Portal peut s'ouvrir…",
                 ui.info("[1/1]"),
-                c.email()
+                assainir_texte(c.email())
             );
             match broker_et_vault("login", a, &comptes, &mut vault) {
                 Ok(t) => {
@@ -306,7 +324,9 @@ fn cmd_refresh(a: &Args, ui: &Ui) -> i32 {
                     println!(
                         "{} token rafraîchi via le PRT (broker) pour '{}' — valide {} min",
                         ui.ok("OK"),
-                        a.id.as_deref().unwrap_or("?"),
+                        a.id.as_deref()
+                            .map(assainir_texte)
+                            .unwrap_or_else(|| "?".into()),
                         ((t.expires_at - maintenant()).max(0)) / 60
                     );
                     0
@@ -353,15 +373,15 @@ fn cmd_list(ui: &Ui) -> i32 {
                 ui.fort("TOKEN")
             );
             for c in &comptes {
-                let etat = match c.vault_prefix() {
-                    Some(prefix) => etat_token(&mut vault, prefix),
-                    None => "mdp au vault".to_string(),
+                let etat = match prefix_de(c) {
+                    Ok(prefix) => etat_token(&mut vault, &prefix),
+                    Err(_) => "vault_prefix invalide".to_string(),
                 };
                 println!(
                     "{:<16} {:<10} {:<34} {}",
-                    c.id(),
+                    assainir_texte(c.id()),
                     c.provider(),
-                    c.email(),
+                    assainir_texte(c.email()),
                     etat
                 );
             }
@@ -398,54 +418,62 @@ fn cmd_status(a: &Args, ui: &Ui) -> i32 {
                 None => comptes.iter().collect(),
             };
             for c in liste {
-                println!("{} {}", ui.fort("compte"), c.id());
+                println!("{} {}", ui.fort("compte"), assainir_texte(c.id()));
                 println!("  provider : {}", c.provider());
-                println!("  email    : {}", c.email());
-                if let Some(prefix) = c.vault_prefix() {
-                    for suffixe in ["client_id", "oauth_token"] {
-                        let cle = format!("{prefix}.{suffixe}");
-                        let present = vault.existe(&cle);
-                        println!(
-                            "  vault {:<12}: {}",
-                            suffixe,
-                            if present { "présent" } else { "absent" }
-                        );
-                    }
-                    let cle = format!("{prefix}.oauth_token");
-                    if let Ok(j) = vault.get(&cle)
-                        && let Some(t) = TokenSet::from_json(&j)
-                    {
-                        let now = maintenant();
-                        match t.statut(now) {
-                            Statut::Valide { expires_at } => println!(
-                                "  token    : {} expire dans {} min (le {})",
-                                ui.ok("valide"),
-                                (expires_at - now) / 60,
-                                date_lisible(expires_at)
-                            ),
-                            Statut::Expire { expires_at } => println!(
-                                "  token    : {} depuis le {} (refresh {})",
-                                ui.err("expiré"),
-                                date_lisible(expires_at),
-                                if t.refresh_token.is_some() {
-                                    "disponible"
-                                } else {
-                                    "absent"
-                                }
-                            ),
-                            Statut::Absent => {}
-                        }
-                        let (exp, scp) = token::infos_affichage(&t.access_token);
-                        if let Some(exp) = exp {
-                            println!("  jwt exp  : {} ({})", exp, date_lisible(exp));
-                        }
-                        if let Some(scp) = scp {
-                            println!("  scopes   : {scp}");
-                        }
-                        // jamais la valeur du token
-                    }
-                } else {
+                println!("  email    : {}", assainir_texte(c.email()));
+                if c.vault_prefix().is_none() {
                     println!("  vault    : mailclient.<id>.password (mot de passe IMAP)");
+                    continue;
+                }
+                let prefix = match prefix_de(c) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        println!("  vault    : vault_prefix invalide dans comptes.json");
+                        continue;
+                    }
+                };
+                for suffixe in ["client_id", "oauth_token"] {
+                    let cle = format!("{prefix}.{suffixe}");
+                    let present = vault.existe(&cle);
+                    println!(
+                        "  vault {:<12}: {}",
+                        suffixe,
+                        if present { "présent" } else { "absent" }
+                    );
+                }
+                let cle = format!("{prefix}.oauth_token");
+                if let Ok(j) = vault.get(&cle)
+                    && let Some(t) = TokenSet::from_json(&j)
+                {
+                    let now = maintenant();
+                    match t.statut(now) {
+                        Statut::Valide { expires_at } => println!(
+                            "  token    : {} expire dans {} min (le {})",
+                            ui.ok("valide"),
+                            (expires_at - now) / 60,
+                            date_lisible(expires_at)
+                        ),
+                        Statut::Expire { expires_at } => println!(
+                            "  token    : {} depuis le {} (refresh {})",
+                            ui.err("expiré"),
+                            date_lisible(expires_at),
+                            if t.refresh_token.is_some() {
+                                "disponible"
+                            } else {
+                                "absent"
+                            }
+                        ),
+                        Statut::Absent => {}
+                    }
+                    let (exp, scp) = token::infos_affichage(&t.access_token);
+                    if let Some(exp) = exp {
+                        println!("  jwt exp  : {} ({})", exp, date_lisible(exp));
+                    }
+                    if let Some(scp) = scp {
+                        // scp vient du payload JWT lu au vault : assaini (audit N2)
+                        println!("  scopes   : {}", assainir_texte(&scp));
+                    }
+                    // jamais la valeur du token
                 }
             }
             0
@@ -467,13 +495,20 @@ fn cmd_logout(a: &Args, ui: &Ui) -> i32 {
                     return 1;
                 }
             };
-            let Some(prefix) = c.vault_prefix() else {
+            if c.vault_prefix().is_none() {
                 eprintln!(
                     "{} le compte '{}' est IMAP, pas de token broker à supprimer.",
                     ui.err("erreur:"),
                     assainir_texte(c.id())
                 );
                 return 1;
+            }
+            let prefix = match prefix_de(c) {
+                Ok(p) => p,
+                Err(e) => {
+                    afficher_erreur(ui, &e.to_string());
+                    return 1;
+                }
             };
             // client_id conservé (id public, non secret, utile à mailclient)
             let cle = format!("{prefix}.oauth_token");
@@ -489,7 +524,7 @@ fn cmd_logout(a: &Args, ui: &Ui) -> i32 {
                 "{} {} secret(s) supprimé(s) du vault pour '{}'",
                 ui.ok("OK"),
                 supprimes,
-                c.id()
+                assainir_texte(c.id())
             );
             0
         }
